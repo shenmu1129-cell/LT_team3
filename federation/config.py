@@ -18,6 +18,8 @@ class FederatedConfig:
     num_rounds: int = 10
     local_epochs: int = 1
     seed: int = 42
+    reference_size: int = 0  # 0 reproduces the legacy positional workflow
+    reference_rule: str = "vfe"
     
     # ========== 模型参数 ==========
     model_path: str = "/home/sutongtong/wwt/model/Qwen3-VL-2B-Instruct"

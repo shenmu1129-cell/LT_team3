@@ -21,6 +21,7 @@ import random
 import torch
 import numpy as np
 from datetime import datetime
+from types import SimpleNamespace
 from torch.utils.data import DataLoader, Subset, Dataset
 
 try:
@@ -43,14 +44,15 @@ from federation.utils import (
 )
 from federation.active_inference import compute_free_energy_components
 
-# 导入模型和数据集
-from test_local_train_mini_qwen3vl_fixed import (
-    Qwen3VLDefenseSystem,
-    OvisDefenseSystem,
-    InternVLDefenseSystem,
-    NuScenesMiniDataset,
-    custom_collate_fn
-)
+from federation.alignment import RULES
+from federation.reference_round import reserve_references, run_reference_round, predict
+
+
+def custom_collate_fn(batch):
+    # Keep the heavyweight vision dependencies out of protocol-only tests.
+    from test_local_train_mini_qwen3vl_fixed import custom_collate_fn as collate
+    return collate(batch)
+
 
 # 导入攻击数据集
 try:
@@ -217,6 +219,9 @@ def ensure_non_empty_partitions(client_indices, num_samples, num_clients, logger
 
 def create_model(config: FederatedConfig):
     """创建防御系统模型"""
+    from test_local_train_mini_qwen3vl_fixed import (
+        Qwen3VLDefenseSystem, OvisDefenseSystem, InternVLDefenseSystem
+    )
     
     if config.model_type == "ovis":
         print(f"创建 OvisDefenseSystem 模型: {config.model_path}")
@@ -269,7 +274,9 @@ def setup_clients(
     config: FederatedConfig,
     train_dataset,
     device: str,
-    logger: FederatedLogger
+    logger: FederatedLogger,
+    private_indices=None,
+    first_reference=None,
 ) -> list:
     """
     初始化联邦客户端
@@ -288,7 +295,12 @@ def setup_clients(
     logger.log("="*60)
     
     # 数据分区
-    num_samples = len(train_dataset)
+    num_samples = len(train_dataset) if private_indices is None else len(private_indices)
+
+    def private_values(values):
+        if private_indices is None:
+            return values
+        return [values[i] for i in private_indices]
     
     if config.partition_mode == "iid":
         client_indices = partition_data_iid(num_samples, config.num_clients)
@@ -298,7 +310,7 @@ def setup_clients(
         
         # 优先方案：基于 nuScenes 场景 (Scene) 进行划分，解决多标签不兼容问题
         if hasattr(train_dataset, 'scene_tokens'):
-            scene_tokens = train_dataset.scene_tokens
+            scene_tokens = private_values(train_dataset.scene_tokens)
             # 将 scene_token (字符串) 映射为整数 ID
             unique_scenes = sorted(list(set(scene_tokens)))
             scene_to_id = {token: i for i, token in enumerate(unique_scenes)}
@@ -308,9 +320,9 @@ def setup_clients(
         # 次选方案：基于已有标签
         if labels is None:
             if hasattr(train_dataset, 'attack_labels'):
-                labels = train_dataset.attack_labels
+                labels = private_values(train_dataset.attack_labels)
             elif hasattr(train_dataset, 'labels'):
-                labels = train_dataset.labels
+                labels = private_values(train_dataset.labels)
             
         if labels is not None and len(np.unique(labels)) > 1:
             logger.log(f"使用基于标签的 Dirichlet 分区 (alpha={config.dirichlet_alpha})")
@@ -322,9 +334,9 @@ def setup_clients(
         # 尝试从数据集获取标签以进行 Shard 分区
         labels = None
         if hasattr(train_dataset, 'attack_labels'):
-            labels = train_dataset.attack_labels
+            labels = private_values(train_dataset.attack_labels)
         elif hasattr(train_dataset, 'labels'):
-            labels = train_dataset.labels
+            labels = private_values(train_dataset.labels)
             
         if labels is not None:
             logger.log(f"使用基于分片(Shard)的 Non-IID 分区")
@@ -340,6 +352,8 @@ def setup_clients(
     )
     
     rng = np.random.RandomState(config.seed)
+    if private_indices is not None:
+        client_indices = [[private_indices[i] for i in group] for group in client_indices]
     all_client_ids = np.arange(config.num_clients)
     num_malicious_clients = int(round(config.num_clients * config.malicious_client_ratio))
     num_malicious_clients = max(0, min(config.num_clients, num_malicious_clients))
@@ -407,6 +421,12 @@ def setup_clients(
         
         # 创建客户端模型（每个客户端有独立的模型实例）
         client_model = create_model(config)
+        if first_reference is not None:
+            # Some backbones replace their classifier on first forward. Build the
+            # optimizer only after the final classifier parameters exist.
+            client_model.to(device).eval()
+            with torch.no_grad():
+                predict(client_model, first_reference, device)
         
         # 创建联邦客户端
         client = FederatedClient(
@@ -514,6 +534,9 @@ def run_federated_round(
     Returns:
         dict: 回合指标
     """
+    if config.reference_size:
+        return run_reference_round(round_id, clients, server, config, comm_manager,
+                                   logger, poison_logits)
     logger.log_round_start(round_id, config.num_rounds)
     comm_manager.reset_round_stats()
     
@@ -903,6 +926,7 @@ def run_federated_training(config: FederatedConfig):
         collate_fn = attack_collate_fn
     else:
         logger.log("使用原始数据集（简单攻击标记 - 初始设置为干净）")
+        from test_local_train_mini_qwen3vl_fixed import NuScenesMiniDataset
         train_dataset = NuScenesMiniDataset(
             dataroot=config.dataroot,
             version=config.version,
@@ -916,11 +940,28 @@ def run_federated_training(config: FederatedConfig):
     train_dataset.get_statistics()
     
     # 初始化客户端
-    clients = setup_clients(config, train_dataset, device, logger)
+    if config.reference_size:
+        if (config.reference_rule not in RULES or config.aggregation_method != "active_inference"
+                or config.enable_server_update or config.free_energy_mode != "kl_entropy"
+                or config.logits_mode != "cls"):
+            raise ValueError("Use aligned rules with kl_entropy, cls, active_inference and no server update")
+        pool, version, private = reserve_references(train_dataset, config, collate_fn)
+        logger.log(f"Shared reference cache: {version}, rule={config.reference_rule}")
+        clients = setup_clients(config, train_dataset, device, logger, private, pool[0])
+    else:
+        logger.log("LEGACY: private batch positions are not sample-aligned")
+        clients = setup_clients(config, train_dataset, device, logger)
     
     # 初始化服务器
-    server = setup_server(config, train_dataset, device, logger)
-    
+    if config.reference_size:
+        # The server needs only cached inputs and the last per-ID consensus.
+        server = SimpleNamespace(references=(pool, version), reference_prior={},
+                                 reference_ids={s for b in pool for s in b["sample_tokens"]})
+        if config.num_rounds <= len(pool):
+            logger.log("Cold start only: no batch will have a prior, all rules use uniform weights")
+    else:
+        server = setup_server(config, train_dataset, device, logger)
+
     # 保存配置
     config.save(os.path.join(config.save_dir, 'config.json'))
     
@@ -952,7 +993,8 @@ def run_federated_training(config: FederatedConfig):
             best_avg_f1 = avg_f1
             if config.save_model_checkpoints:
                 # 保存最佳服务器模型
-                server.save_model(os.path.join(config.save_dir, 'best_server_model.pth'))
+                if not config.reference_size:
+                    server.save_model(os.path.join(config.save_dir, 'best_server_model.pth'))
                 # 保存最佳客户端模型
                 for client in clients:
                     torch.save(
@@ -1000,7 +1042,10 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=42, help='随机种子')
     
     # 主动推理参数
-    parser.add_argument('--free_energy_mode', type=str, default='ce_entropy',
+    parser.add_argument('--reference_size', type=int, default=None,
+                        help='Number of cached train-only references (0: legacy)')
+    parser.add_argument('--reference_rule', choices=RULES, default=None)
+    parser.add_argument('--free_energy_mode', type=str, default=None,
                         choices=['kl_entropy', 'ce_entropy'], help='自由能计算模式')
     parser.add_argument('--tau', type=float, default=1.0, help='权重计算温度')
     parser.add_argument('--lambda_entropy', type=float, default=0.1, help='KL方案熵权重')
@@ -1108,7 +1153,8 @@ def main():
             num_rounds=args.num_rounds,
             local_epochs=args.local_epochs,
             seed=args.seed,
-            free_energy_mode=args.free_energy_mode,
+            free_energy_mode=args.free_energy_mode or (
+                "kl_entropy" if args.reference_size else "ce_entropy"),
             tau=args.tau,
             lambda_entropy=args.lambda_entropy,
             gamma_entropy=args.gamma_entropy,
@@ -1151,6 +1197,17 @@ def main():
             verbose=args.verbose
         )
     
+    if args.reference_size is not None and args.reference_size < 0:
+        raise ValueError("Reference size cannot be negative")
+    if args.reference_size is not None:
+        config.reference_size = args.reference_size
+    if args.reference_rule is not None:
+        config.reference_rule = args.reference_rule
+        if not config.reference_size:
+            raise ValueError("--reference_rule requires a positive reference size")
+    if args.free_energy_mode is not None:
+        config.free_energy_mode = args.free_energy_mode
+
     # 验证配置
     config.validate()
     
