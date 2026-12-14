@@ -70,3 +70,8 @@ reproduction. Do not use it to demonstrate semantic alignment.
 * Communication counts include serialized logits with one broadcast. Metadata,
   transport overhead and initial cache distribution are excluded. Start a new
   run with empty priors. In-memory references are not checkpointed.
+
+For a supervised-only ablation in this path, set `--beta 0` to retain CE
+while zeroing the reference KL coefficient. The raw KL is still logged.
+The Fig. R4 test chooses a temperature solely to reproduce the illustrative
+0.4 / 0.2 / 0.4 weights. This fixture is independent of training settings.

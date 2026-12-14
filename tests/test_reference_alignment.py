@@ -161,3 +161,44 @@ def test_full_training_entry(tmp_path, monkeypatch):
     assert rounds[0]["reference"]["warm"] == [False, False]
     assert rounds[1]["reference"]["warm"] == [True, True]
     assert rounds[1]["reference"]["ids"] == rounds[0]["reference"]["ids"]
+
+
+def test_illustration_r4_reproduces_two_to_one_ratio():
+    # Identical first and third clients, with temperature chosen to give
+    # client 2 half the relative weight of client 1 on the common A/B rows.
+    packets = [P, replace(Q, ids=("C", "A", "B"), logits=Q.logits[[2, 0, 1]]),
+               replace(P, client_id=8, ids=("B", "A"), logits=P.logits[[1, 0]])]
+    memory = {("v", s): v for s, v in zip(IDS, Z)}
+    scores = agg(packets, memory.copy()).energy
+    tau = (scores[1] - scores[0]).item() / np.log(2)
+    result = agg(packets, memory, tau=tau)
+    torch.testing.assert_close(result.weights, torch.tensor([.4, .2, .4]))
+    torch.testing.assert_close(result.effective[:, 2], torch.tensor([2 / 3, 1 / 3, 0.]))
+    torch.testing.assert_close(result.logits[2], (2 * P.logits[2] + Q.logits[2]) / 3)
+
+
+def test_generation_without_eligible_defense_samples():
+    from federation.reference_round import update
+
+    class Auxiliary(Tiny):
+        def _train_generation_forward(self):
+            pass
+
+        def forward(self, images, points, mode, **kwargs):
+            y = self.fc(points)
+            if mode == "train_generation":
+                return dict(cls_logits=y, detect_loss=y.square().mean(), defend_loss=0.)
+            return y
+
+    model = Auxiliary()
+    cfg = FederatedConfig(reference_size=3, train_generation=True, beta=0.)
+    cfg.validate()
+    client = SimpleNamespace(device="cpu", model=model,
+                             optimizer=torch.optim.SGD(model.parameters(), lr=.01))
+    private = dict(images=[], pointclouds=torch.ones(2, 3), labels=torch.zeros(2, dtype=torch.long),
+                   attack_types=["normal", "normal"])
+    ref = dict(images=[], pointclouds=torch.zeros(3, 3), sample_tokens=IDS)
+    metrics = update(client, private, ref, agg([P, Q]), cfg)
+    assert metrics["defend"] == 0.
+    assert metrics["loss"] == pytest.approx(cfg.alpha * metrics["ce"] +
+                                              cfg.generation_beta * metrics["detect"])

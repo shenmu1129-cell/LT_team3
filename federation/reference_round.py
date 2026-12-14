@@ -52,7 +52,10 @@ def update(client, private, ref, target, cfg):
             out = model(private["images"], points, mode="train_generation",
                         labels=labels, attack_types_gt=private["attack_types"])
             logits = out["cls_logits"]
-            detect, defend = out["detect_loss"], out["defend_loss"]
+            # Enhanced models can return the Python scalar 0.0 when a batch
+            # contains no examples eligible for an auxiliary task.
+            detect = torch.as_tensor(out["detect_loss"], device=client.device)
+            defend = torch.as_tensor(out["defend_loss"], device=client.device)
         else:
             logits = model(private["images"], points, mode="train")
             detect = defend = logits.new_zeros(())

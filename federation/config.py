@@ -112,7 +112,11 @@ class FederatedConfig:
         assert self.local_epochs > 0, "local_epochs必须大于0"
         
         assert 0 < self.alpha <= 1, "alpha必须在(0, 1]范围内"
-        assert 0 < self.beta <= 1, "beta必须在(0, 1]范围内"
+        if self.reference_size:
+            if not 0 <= self.beta <= 1:
+                raise ValueError("Aligned KD coefficient must be in [0, 1]")
+        else:
+            assert 0 < self.beta <= 1, "beta必须在(0, 1]范围内"
         assert self.temperature > 0, "temperature必须大于0"
         
         assert self.free_energy_mode in ["kl_entropy", "ce_entropy"], \
